@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import copy
 import os
@@ -47,6 +47,13 @@ from ._job_bundle import (
     read_queue_parameter_definitions,
     write_job_bundle,
 )
+from ._ocio import (
+    OCIO_CONFIG_PARAMETER,
+    add_ocio_job_environment,
+    is_ocio_file,
+    session_ocio_config,
+    with_ocio_assets,
+)
 from ._version import version
 from .hip_settings import HoudiniSubmitterUISettings
 import hou
@@ -84,6 +91,7 @@ class HoudiniSubmitterSettings(BaseSubmitterSettings):
     rop_node_path: str = ""
     include_adaptor_wheels: bool = False
     adaptor_wheels: str = ""
+    ocio_config: str = field(default_factory=session_ocio_config)
 
 
 class HoudiniSubmitter(BaseSubmitter):
@@ -176,15 +184,16 @@ class HoudiniSubmitter(BaseSubmitter):
             if scan_assets:
                 try:
                     refs = _get_scene_asset_references(rop)
-                    settings.input_filenames = sorted(refs.input_filenames)
-                    settings.input_directories = sorted(refs.input_directories)
-                    settings.output_directories = sorted(refs.output_directories)
-                    if settings.output_directories:
-                        settings.output_path = settings.output_directories[0]
                 except Exception:
                     # Scene scan can fail (e.g. missing/locked nodes); keep the
                     # hip-file baseline rather than breaking settings collection.
-                    pass
+                    refs = AssetReferences(input_filenames=set(settings.input_filenames))
+                refs = with_ocio_assets(refs, settings.ocio_config)
+                settings.input_filenames = sorted(refs.input_filenames)
+                settings.input_directories = sorted(refs.input_directories)
+                settings.output_directories = sorted(refs.output_directories)
+                if settings.output_directories:
+                    settings.output_path = settings.output_directories[0]
 
         return settings
 
@@ -221,6 +230,7 @@ class HoudiniSubmitter(BaseSubmitter):
             houdini_settings.adaptor_wheels
         )
         _apply_adaptor_wheels_override(job_template, wheels_enabled)
+        add_ocio_job_environment(job_template, houdini_settings.ocio_config)
 
         return job_template
 
@@ -249,7 +259,13 @@ class HoudiniSubmitter(BaseSubmitter):
 
         # A headless caller (e.g. AYON) passes the node's own queue parameters again,
         # so merge them, letting a caller value win over the node's.
-        return merge_parameter_values(parameter_values, queue_parameters)
+        parameter_values = merge_parameter_values(parameter_values, queue_parameters)
+        if is_ocio_file(houdini_settings.ocio_config):
+            parameter_values = merge_parameter_values(
+                parameter_values,
+                [{"name": OCIO_CONFIG_PARAMETER, "value": houdini_settings.ocio_config}],
+            )
+        return parameter_values
 
     def get_asset_references(self, settings: BaseSubmitterSettings) -> AssetReferences:
         rop = self._require_rop()
@@ -258,7 +274,8 @@ class HoudiniSubmitter(BaseSubmitter):
         # headless consumer gets real input/output paths without a prior
         # "Parse Files" pass. Returns the typed AssetReferences per the
         # BaseSubmitter contract; callers serialize with .to_dict().
-        return _get_scene_asset_references(rop)
+        houdini_settings = cast(HoudiniSubmitterSettings, settings)
+        return with_ocio_assets(_get_scene_asset_references(rop), houdini_settings.ocio_config)
 
 
 def _get_houdini_version() -> str:
@@ -783,10 +800,8 @@ def _create_job_bundle(
     # through one implementation. Pass the submitter's own get_settings() (read
     # from this ROP) so the settings-driven builders see the node's real values;
     # the produced bundle matches what the node configures.
-    # The dialog-provided asset_references are written as-is (they carry the
-    # user's Job Attachments edits) rather than re-scanned, so scan_assets=False
-    # skips get_settings()'s scene/USD asset walk whose output this path would
-    # only discard (the dialog already scanned the scene once when it opened).
+    # Preserve the dialog's Job Attachments edits and add only the session's
+    # OCIO dependencies. The dialog already scanned the scene when it opened.
     submitter = HoudiniSubmitter(rop_node.path())
     settings = submitter.get_settings(scan_assets=False)
     job_template = submitter.get_job_template(settings, host_requirements)
@@ -797,7 +812,7 @@ def _create_job_bundle(
         settings=settings,
         job_template=job_template,
         parameter_values=parameter_values,
-        asset_references=asset_references,
+        asset_references=with_ocio_assets(asset_references, settings.ocio_config),
     )
     write_job_bundle(context, job_bundle_dir)
 
